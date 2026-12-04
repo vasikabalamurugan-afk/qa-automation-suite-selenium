@@ -1,0 +1,156 @@
+name: QA Automation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 2 * * *"      # nightly, 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notify-start:
+    name: Email - pipeline triggered
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send "pipeline triggered" email
+        continue-on-error: true
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_SUBJECT: "[QA] Pipeline triggered: ${{ github.repository }} (${{ github.event_name }})"
+          MAIL_BODY: |
+            The QA automation pipeline has been triggered.
+
+            Repository   : ${{ github.repository }}
+            Event        : ${{ github.event_name }}
+            Triggered by : ${{ github.actor }}
+            Branch       : ${{ github.head_ref || github.ref_name }}
+            Pull request : ${{ github.event_name == 'pull_request' && format('#{0} - {1}', github.event.pull_request.number, github.event.pull_request.title) || 'n/a' }}
+
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/send_mail.py
+
+  api-db:
+    name: API + DB tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Run API and DB tests
+        run: mvn -B test -Dgroups=api,db
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results-api-db
+          path: target/allure-results
+          if-no-files-found: ignore
+
+  ui:
+    name: UI tests (${{ matrix.browser }})
+    needs: api-db
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]     # both are preinstalled on ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Run UI tests
+        run: mvn -B test -Dgroups=ui -Dbrowser=${{ matrix.browser }} -Dheadless=true -DthreadCount=3
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results-ui-${{ matrix.browser }}
+          path: target/allure-results
+          if-no-files-found: ignore
+      - name: Upload failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.browser }}
+          path: target/screenshots
+          if-no-files-found: ignore
+
+  report:
+    name: Build Allure report
+    needs: [api-db, ui]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: allure-results-*
+          path: target/allure-results
+          merge-multiple: true
+      - name: Generate report
+        run: mvn -B allure:report
+      - name: Upload Allure report
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: target/site/allure-maven-plugin
+
+  notify-result:
+    name: Email - pipeline result
+    needs: [api-db, ui, report]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Work out overall result
+        id: overall
+        run: |
+          if [ "${{ needs.api-db.result }}" = "success" ] && [ "${{ needs.ui.result }}" = "success" ]; then
+            echo "label=PASSED" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=FAILED" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Send "pipeline result" email
+        continue-on-error: true
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_SUBJECT: "[QA] ${{ steps.overall.outputs.label }}: ${{ github.repository }} (${{ github.event_name }})"
+          MAIL_BODY: |
+            QA automation pipeline finished: ${{ steps.overall.outputs.label }}
+
+            API + DB tests : ${{ needs.api-db.result }}
+            UI tests       : ${{ needs.ui.result }}
+            Allure report  : ${{ needs.report.result }}  (download the "allure-report" artifact from the run page)
+
+            Repository   : ${{ github.repository }}
+            Event        : ${{ github.event_name }}
+            Triggered by : ${{ github.actor }}
+            Branch       : ${{ github.head_ref || github.ref_name }}
+            Pull request : ${{ github.event_name == 'pull_request' && format('#{0} - {1}', github.event.pull_request.number, github.event.pull_request.title) || 'n/a' }}
+
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/send_mail.py
